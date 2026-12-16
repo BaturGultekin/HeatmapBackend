@@ -1,3 +1,13 @@
 cptac_proteomics.json
 .openai_key
 package-lock.json
+
+# Operating system files
+.DS_Store
+
+# Python compiled files and cache directories
+__pycache__/
+*.py[cod]
+
+# Local application logs
+*.log

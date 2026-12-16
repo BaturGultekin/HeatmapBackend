@@ -1729,9 +1729,12 @@ def validate_command_values(
             if criteria_axis is None:
                 criteria_axis = current_axis
 
-            elif current_axis != criteria_axis:
+            elif (
+                action == "multi_exclude"
+                and current_axis != criteria_axis
+            ):
                 return False, (
-                    "All conditions in a combined filter must belong "
+                    "All conditions in a combined exclusion must belong "
                     "to the same metadata axis."
                 )
 

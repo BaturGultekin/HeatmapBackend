@@ -75,6 +75,8 @@ from .correlation_engine import (
 )
 
 
+from .data_import.axis_resolution import resolve_feature_axis
+
 # Set up logger
 logger = logging.getLogger('heatviz')
 # Default parameters for initial processing and layout generation
@@ -886,6 +888,129 @@ def read_uploaded_file(file_path, original_filename):
     return df
 
 
+
+def _process_structured_upload(uploaded_file):
+    """Process uploads using the v2.3.0 structured importer."""
+    import tempfile
+    from pathlib import Path
+    from .data_import.exceptions import DataImportError
+    from .data_import.preprocessing import preprocess_tabular_file
+    from .data_import.clustergrammer_adapter import (
+        prepare_clustergrammer_input,
+    )
+    from .data_import.session_storage import save_structured_session
+    from .data_import.api_compat import (
+        legacy_missing_summary,
+        write_legacy_session,
+    )
+
+    session_id = str(uuid.uuid4())
+    prefix = os.path.join(UPLOAD_DIR, session_id)
+    original_path = None
+
+    try:
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+        suffix = Path(uploaded_file.name).suffix.lower()
+
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f"upload-{session_id}-",
+            suffix=suffix,
+            dir=UPLOAD_DIR,
+            delete=False
+        ) as handle:
+            original_path = handle.name
+            for chunk in uploaded_file.chunks():
+                handle.write(chunk)
+
+        preprocessed = preprocess_tabular_file(
+            original_path, uploaded_file.name
+        )
+
+        # Existing frontend has no structure-review confirmation UI.
+        # Do not silently accept ambiguous or problematic imports.
+        if preprocessed.requires_review:
+            return JsonResponse({
+                "error": "Dataset requires import review before clustering.",
+                "error_code": "IMPORT_REQUIRES_REVIEW",
+                "import_preview": preprocessed.to_preview_dict()
+            }, status=422)
+
+        prepared = prepare_clustergrammer_input(preprocessed)
+
+        save_structured_session(prepared, prefix)
+        write_legacy_session(
+            prepared, UPLOAD_DIR, session_id
+        )
+
+        if preprocessed.value_analysis.has_missing_values:
+            return JsonResponse({
+                "session_id": session_id,
+                "has_missing_values": True,
+                "missing_value_summary": legacy_missing_summary(
+                    preprocessed
+                ),
+                "import_preview": preprocessed.to_preview_dict()
+            }, status=200)
+
+        response_data = make_cluster(
+            structured_import=prepared,
+            imputation_method="auto",
+            zscore_axis="row"
+        )
+
+        if isinstance(response_data, dict):
+            if "error" in response_data:
+                raise RuntimeError(response_data["error"])
+            heatmap_data = response_data
+        elif isinstance(response_data, str):
+            heatmap_data = json.loads(response_data)
+        else:
+            raise TypeError("Unexpected clustering response type.")
+
+        task_status_cache[session_id] = {
+            "status": "disabled",
+            "message": "3D layout generation disabled."
+        }
+
+        return JsonResponse({
+            "session_id": session_id,
+            "has_missing_values": False,
+            "heatmap_data": heatmap_data,
+            "global_3d_positions_status": "disabled",
+            "import_preview": preprocessed.to_preview_dict()
+        }, status=200)
+
+    except DataImportError as error:
+        logger.warning("Structured import rejected: %s", error)
+        for suffix in (
+            ".tsv", "_metadata.json",
+            "_structured.npz", "_structured.json"
+        ):
+            target = prefix + suffix
+            if os.path.isfile(target):
+                os.remove(target)
+        return JsonResponse(error.to_dict(), status=422)
+
+    except Exception:
+        logger.exception("Structured upload failed.")
+        for suffix in (
+            ".tsv", "_metadata.json",
+            "_structured.npz", "_structured.json"
+        ):
+            target = prefix + suffix
+            if os.path.isfile(target):
+                os.remove(target)
+        return JsonResponse({
+            "error": "Could not process the uploaded dataset."
+        }, status=500)
+
+    finally:
+        if original_path and os.path.exists(original_path):
+            os.remove(original_path)
+
+
 @api_view(['POST'])
 @parser_classes([MultiPartParser])
 def process_data_view(request):
@@ -899,6 +1024,9 @@ def process_data_view(request):
     file = request.FILES.get('data')
     if not file:
         return Response({"error": "No file provided"}, status=status.HTTP_400_BAD_REQUEST)
+
+    if os.environ.get("CLUSTERCHIRP_STRUCTURED_IMPORT") == "1":
+        return _process_structured_upload(file)
 
     # --- DUPLICATE UPLOAD DETECTION (DISABLED) ---
     # This was causing issues when users close tab and try to re-upload.
@@ -1193,51 +1321,201 @@ def get_3d_coords_view(request, session_id: str):
 
 
 
+
 def handle_strategy_processing(request):
-    """Handle the second step - processing with selected imputation strategy"""
+    'Apply the selected imputation strategy and persist its result.'
+    from .data_import.exceptions import DataImportError
+    from .data_import.imputation import (
+        SUPPORTED_METHODS,
+        impute_structured_input,
+    )
+    from .data_import.session_storage import (
+        load_structured_session,
+        save_structured_session,
+        save_imputation_state,
+    )
+
+    session_id = request.data.get("session_id")
+    strategy = request.data.get("imputation_strategy")
+
     try:
-        session_id = request.data.get('session_id')
-        strategy = request.data.get('imputation_strategy')
-        strategy_params = request.data.get('strategy_parameters')
-        
-        # Parse strategy parameters if provided
-        imputation_kwargs = {}
-        if strategy_params:
-            if isinstance(strategy_params, str):
-                imputation_kwargs = json.loads(strategy_params)
-            else:
-                imputation_kwargs = strategy_params
-        
-        # Reconstruct file path
-        filename = f"{session_id}.tsv"
-        file_path = os.path.join(UPLOAD_DIR, filename)
-        
-        if not os.path.exists(file_path):
+        if str(uuid.UUID(str(session_id))) != session_id:
+            raise ValueError("Invalid session ID")
+    except (ValueError, TypeError):
+        return JsonResponse({
+            "error": "Invalid session ID."
+        }, status=400)
+
+    if not isinstance(strategy, str) or not strategy:
+        return JsonResponse({
+            "error": "Missing imputation strategy."
+        }, status=400)
+
+    if strategy not in SUPPORTED_METHODS:
+        return JsonResponse({
+            "error": "Unsupported imputation strategy."
+        }, status=400)
+
+    parameters = request.data.get("strategy_parameters")
+    try:
+        kwargs = json.loads(parameters) if isinstance(
+            parameters, str
+        ) else (parameters or {})
+        if not isinstance(kwargs, dict):
+            raise ValueError("Parameters must be a JSON object.")
+    except (ValueError, TypeError):
+        return JsonResponse({
+            "error": "Invalid imputation parameters."
+        }, status=400)
+
+    prefix = os.path.join(UPLOAD_DIR, session_id)
+    tsv_path = prefix + ".tsv"
+    manifest_path = prefix + "_structured.json"
+    matrix_path = prefix + "_structured.npz"
+    structured_strategy_selected = False
+
+    try:
+        if os.path.exists(manifest_path) or os.path.exists(matrix_path):
+            # Always start from the original, unmodified structured upload.
+            prepared = load_structured_session(prefix)
+
+            # Mark the session as processing before changing its imputed
+            # sidecar. Correlation requests must not use a stale result.
+            save_imputation_state(
+                prefix, strategy, status="processing"
+            )
+            structured_strategy_selected = True
+
+            # Apply the selected method once to a working copy.
+            imputed_prepared = impute_structured_input(
+                prepared,
+                method=strategy,
+                **kwargs
+            )
+
+            # Persist the exact imputed measurements before clustering.
+            # Clustergrammer may normalize its internal network representation;
+            # the saved session must retain the pre-normalization measurements.
+            save_structured_session(
+                imputed_prepared,
+                prefix + "_imputed"
+            )
+
+            # Cluster the same object without imputing it again.
+            response_data = make_cluster(
+                structured_import=imputed_prepared,
+                structured_is_imputed=True,
+                imputation_method=strategy,
+                zscore_axis="row",
+            )
+
+        elif os.path.isfile(tsv_path):
+            # Migrate normalized legacy TSVs into the structured
+            # session format so heatmap and correlation use
+            # identical measurements.
+
+            from .data_import.preprocessing import (
+                preprocess_tabular_file,
+            )
+            from .data_import.clustergrammer_adapter import (
+                prepare_clustergrammer_input,
+            )
+
+            # Fail closed for correlation as soon as a strategy
+            # is selected. Keep this state if any later step fails.
+            save_imputation_state(
+                prefix, strategy, status="processing"
+            )
+            structured_strategy_selected = True
+
+            # Parse the existing normalized TSV without changing
+            # the original legacy file.
+            preprocessed = preprocess_tabular_file(
+                tsv_path,
+                os.path.basename(tsv_path),
+            )
+
+            # Do not silently accept ambiguous datasets.
+            if preprocessed.requires_review:
+                return JsonResponse({
+                    "error": (
+                        "Dataset requires import review "
+                        "before clustering."
+                    ),
+                    "error_code": "IMPORT_REQUIRES_REVIEW",
+                    "import_preview": (
+                        preprocessed.to_preview_dict()
+                    ),
+                }, status=422)
+
+            # Create and persist the original structured dataset.
+            prepared = prepare_clustergrammer_input(
+                preprocessed
+            )
+
+            save_structured_session(
+                prepared,
+                prefix,
+            )
+
+            # Apply the selected strategy exactly once.
+            imputed_prepared = impute_structured_input(
+                prepared,
+                method=strategy,
+                **kwargs
+            )
+
+            # Persist the exact measurements used by the heatmap.
+            save_structured_session(
+                imputed_prepared,
+                prefix + "_imputed",
+            )
+
+            # Do not impute again inside make_cluster.
+            response_data = make_cluster(
+                structured_import=imputed_prepared,
+                structured_is_imputed=True,
+                imputation_method=strategy,
+                zscore_axis="row",
+            )
+
+        else:
             return JsonResponse({
-                "error": "Session file not found. Please re-upload your data."
+                "error": "Session data not found."
             }, status=404)
-        
-        # Call make_cluster with imputation parameters
-        response_data = make_cluster(
-            data=file_path,
-            imputation_method=strategy,
-            zscore_axis='row',
-            **imputation_kwargs  # Pass all strategy parameters as kwargs
-        )
+
+        if isinstance(response_data, dict):
+            if "error" in response_data:
+                raise RuntimeError(response_data["error"])
+            heatmap_data = response_data
+        elif isinstance(response_data, str):
+            heatmap_data = json.loads(response_data)
+        else:
+            raise TypeError("Unexpected clustering response.")
+
+        # Mark completion only after imputation, persistence, clustering,
+        # and response parsing have all succeeded.
+        if structured_strategy_selected:
+            save_imputation_state(
+                prefix, strategy, status="completed"
+            )
 
         return JsonResponse({
             "session_id": session_id,
-            "heatmap_data": json.loads(response_data)
+            "heatmap_data": heatmap_data
         }, status=200)
-        
-    except Exception as e:
-        error_trace = traceback.format_exc()
-        logger.error(f"Error processing with strategy: {str(e)}\n{error_trace}")
+
+    except DataImportError as error:
+        return JsonResponse(error.to_dict(), status=422)
+
+    except Exception:
+        logger.exception("Imputation strategy processing failed.")
         return JsonResponse({
-            "error": str(e),
-            "traceback": error_trace
+            "error": "Imputation or clustering failed."
         }, status=500)
-    
+
+
+
 
 def analyze_missing_values(df):
     """Analyze missing values in the DataFrame.
@@ -1329,10 +1607,21 @@ def cleanup_session(request):
     if not session_id:
         return Response({"error": "No session_id provided"}, status=400)
 
+    try:
+        if str(uuid.UUID(str(session_id))) != session_id:
+            raise ValueError("Invalid session ID")
+    except (ValueError, TypeError):
+        return Response({"error": "Invalid session ID."}, status=400)
+
     # List of all files to clean up for a session
     files_to_delete = [
         f"{session_id}.tsv",
         f"{session_id}_metadata.json",
+        f"{session_id}_structured.npz",
+        f"{session_id}_structured.json",
+        f"{session_id}_imputed_structured.npz",
+        f"{session_id}_imputed_structured.json",
+        f"{session_id}_imputation.json",
     ]
 
     files_deleted = []
@@ -1361,12 +1650,44 @@ def cleanup_session(request):
 
 
 # Add this validation function at the top of your views.py file
-def validate_command_values(action, target, value, df, metadata=None, filters=None):
+FEATURE_AXIS_DEPENDENT_ACTIONS = frozenset({
+    "search",
+    "sort_by_expression",
+    "gene_filter",
+    "functional_filter",
+    "pathway_filter",
+    "enrich",
+    "enrichment",
+})
+
+
+def validate_command_values(
+    action, target, value, df, metadata=None,
+    filters=None, cluster_axis_choice='auto',
+    homepage=False
+):
     """
     Validate if the requested values exist in the dataset
     Returns (is_valid, error_message)
     """
     import pandas as pd
+
+    axis_dependent_actions = FEATURE_AXIS_DEPENDENT_ACTIONS
+
+    if action in axis_dependent_actions:
+        axis_resolution = resolve_feature_axis(
+            metadata=metadata,
+            cluster_axis_choice=cluster_axis_choice,
+            homepage=homepage,
+        )
+
+        if axis_resolution["requires_confirmation"]:
+            return (
+                False,
+                "Biological feature orientation is ambiguous. "
+                "Select Rows or Columns in the Cluster Analysis Axis "
+                "control before running this feature-dependent command.",
+            )
 
     # Handle multi-filter actions - validate against either metadata axis.
     if action in ["multi_filter", "multi_exclude"]:
@@ -1487,24 +1808,17 @@ def validate_command_values(action, target, value, df, metadata=None, filters=No
                 return False, f"value not found: '{target}' field not found in row metadata"
     
     elif action == "search":
-        # Infer which physical matrix axis contains biological features.
-        has_row_metadata = bool(
-            metadata
-            and isinstance(metadata, dict)
-            and metadata.get("row")
-        )
-        has_col_metadata = bool(
-            metadata
-            and isinstance(metadata, dict)
-            and metadata.get("col")
+        axis_resolution = resolve_feature_axis(
+            metadata=metadata,
+            cluster_axis_choice=cluster_axis_choice,
+            homepage=homepage
         )
 
-        if has_row_metadata and not has_col_metadata:
-            feature_axis = "columns"
-        else:
-            # Preserve existing behavior for column metadata, no metadata,
-            # or ambiguous metadata on both axes.
-            feature_axis = "rows"
+        feature_axis = (
+            "columns"
+            if axis_resolution["feature_axis"] == "col"
+            else "rows"
+        )
 
         if hasattr(df, "columns") and len(df.columns) > 0:
             matrix_start_row, matrix_start_col = detect_matrix_start(df)
@@ -1612,36 +1926,30 @@ def validate_command_values(action, target, value, df, metadata=None, filters=No
 
 
     elif action == "sort_by_expression":
-        has_row_metadata = bool(
-            isinstance(metadata, dict) and metadata.get("row")
-        )
-        has_col_metadata = bool(
-            isinstance(metadata, dict) and metadata.get("col")
-        )
-
-        if has_row_metadata and has_col_metadata:
-            return False, (
-                "Cannot determine the biological feature axis because "
-                "metadata exists on both rows and columns."
-            )
 
         if not isinstance(value, str) or not value.strip():
             return False, "Expression sorting requires a valid feature name."
 
+        axis_resolution = resolve_feature_axis(
+            metadata=metadata,
+            cluster_axis_choice=cluster_axis_choice,
+            homepage=homepage
+        )
+
         matrix_start_row, matrix_start_col = detect_matrix_start(df)
 
-        if has_row_metadata and not has_col_metadata:
-            # Samples are rows; features are columns.
+        if axis_resolution["feature_axis"] == "col":
             feature_names = [
                 str(name)
                 for name in df.columns[matrix_start_col:]
                 if pd.notna(name)
             ]
         else:
-            # Features are rows (existing default when no metadata).
             feature_names = [
                 str(name)
-                for name in df.iloc[matrix_start_row:, 0].dropna().tolist()
+                for name in df.iloc[
+                    matrix_start_row:, 0
+                ].dropna().tolist()
                 if pd.notna(name)
             ]
 
@@ -1707,6 +2015,22 @@ def command_execution(request):
         filters = current_state.get('filters', {})
         command_history = current_state.get('commandHistory', [])
         transformation = current_state.get('transformation', {})
+
+        cluster_axis_choice = current_state.get(
+            'clusterAxisChoice',
+            'auto'
+        )
+
+        if cluster_axis_choice not in ('auto', 'row', 'col'):
+            logger.warning(
+                "Invalid cluster axis preference: %s. Using auto.",
+                cluster_axis_choice
+            )
+            cluster_axis_choice = 'auto'
+
+        homepage = bool(
+            current_state.get('homepage', False)
+        )
 
         if not session_id or (not command and not workflow_action):
             return Response(
@@ -1987,7 +2311,14 @@ def command_execution(request):
 
         else:    
             # ✅ Build Prompt for ChatGPT with metadata
-            prompt = build_prompt(command, command_history, filters, metadata)
+            prompt = build_prompt(
+                command,
+                command_history,
+                filters,
+                metadata,
+                cluster_axis_choice=cluster_axis_choice,
+                homepage=homepage
+            )
 
             openai_api_key = os.environ.get("OPENAI_API_KEY")
             
@@ -2237,9 +2568,37 @@ def command_execution(request):
         validation_filters = ollama_response if action == "set_clustering" else filter_list
 
         # Validate the command values against actual data
-        is_valid, error_message = validate_command_values(action, target, value, df, metadata, filters=validation_filters)
+        is_valid, error_message = validate_command_values(
+            action,
+            target,
+            value,
+            df,
+            metadata,
+            filters=validation_filters,
+            cluster_axis_choice=cluster_axis_choice,
+            homepage=homepage
+        )
 
         if not is_valid:
+
+            if action in FEATURE_AXIS_DEPENDENT_ACTIONS:
+
+                axis_resolution = resolve_feature_axis(
+                    metadata=metadata,
+                    cluster_axis_choice=cluster_axis_choice,
+                    homepage=homepage,
+                )
+
+                if axis_resolution["requires_confirmation"]:
+                    return Response({
+                        "error": error_message,
+                        "code": "AXIS_CONFIRMATION_REQUIRED",
+                        "requires_axis_confirmation": True,
+                        "resolved_feature_axis": axis_resolution["feature_axis"],
+                        "axis_resolution_method": axis_resolution["method"],
+                        "commandHistory": command_history + [command],
+                    }, status=200)
+
             return Response({
                 "error": error_message,
                 "commandHistory": command_history + [command]
@@ -2253,6 +2612,11 @@ def command_execution(request):
         distance_from_response = ollama_response.get("distance", "")
         linkage_from_response = ollama_response.get("linkage", "")
 
+        axis_resolution = resolve_feature_axis(
+            metadata=metadata,
+            cluster_axis_choice=cluster_axis_choice,
+            homepage=homepage
+        )
 
         if action in VIEW_ONLY_ACTIONS:
             # View-only command - no re-clustering needed
@@ -2260,6 +2624,9 @@ def command_execution(request):
                 "action": action,
                 "target": target,
                 "value": value,
+                "resolved_feature_axis": axis_resolution["feature_axis"],
+                "axis_resolution_method": axis_resolution["method"],
+                "requires_axis_confirmation": axis_resolution["requires_confirmation"],
                 "updated_filters": filters, # Send back original filters
                 "commandHistory": command_history + [command]                
             }
@@ -2870,192 +3237,574 @@ All existing functionality is preserved with 10-20x performance improvement.
 def correlation_network(request):
     import pandas as pd
 
-    """
-    Ultra-optimized correlation network function.
-    
-    This is a DROP-IN REPLACEMENT for your existing function with:
-    - 10-20x performance improvement
-    - Same API interface
-    - Enhanced error handling
-    - Progress estimation
-    - Memory optimization
-    """
+    from .data_import.exceptions import DataImportError
+
+    gene_ids = []
+
     try:
-        session_id = request.data.get('sessionId')
-        gene_ids = request.data.get('geneIds', [])
-        filters = request.data.get('filters', {})
-        
-        # Basic validation (UNCHANGED)
+        session_id = request.data.get("sessionId")
+        gene_ids = request.data.get("geneIds", [])
+        filters = request.data.get("filters", {}) or {}
+        feature_axis = request.data.get("featureAxis")
+
+        # --------------------------------------------------
+        # 1. Validate session ID
+        # --------------------------------------------------
+
         if not session_id:
-            return Response({"error": "Missing 'sessionId'."}, status=400)
-        
-        if not gene_ids or len(gene_ids) == 0:
-            return Response({"error": "Missing or empty 'geneIds'."}, status=400)
-        
-        # Additional validation for large datasets
+            return Response(
+                {"error": "Missing 'sessionId'."},
+                status=400
+            )
+
+        try:
+            normalized_id = str(uuid.UUID(str(session_id)))
+
+            if normalized_id != str(session_id):
+                raise ValueError("Non-canonical session ID")
+
+            session_id = normalized_id
+
+        except (ValueError, TypeError, AttributeError):
+            return Response(
+                {"error": "Invalid session ID."},
+                status=400
+            )
+
+        # --------------------------------------------------
+        # 2. Normalize gene selection
+        # --------------------------------------------------
+
+        if isinstance(gene_ids, str):
+            gene_ids = [gene_ids]
+
+        if not isinstance(gene_ids, (list, tuple, set)):
+            return Response(
+                {"error": "'geneIds' must be a list of identifiers."},
+                status=400
+            )
+
+        gene_ids = list(gene_ids)
+
+        if not gene_ids:
+            return Response(
+                {"error": "Missing or empty 'geneIds'."},
+                status=400
+            )
+
         if len(gene_ids) > 50000:
             return Response({
                 "error": "Too many genes requested. Maximum 50,000 genes allowed.",
                 "requested": len(gene_ids),
                 "maximum": 50000
             }, status=400)
-        
-        # Load the session data file (UNCHANGED)
-        file_path = os.path.join(UPLOAD_DIR, f"{session_id}.tsv")
-        if not os.path.exists(file_path):
-            return Response({"error": "Session data not found."}, status=404)
-        
-        df = pd.read_csv(file_path, sep="\t")
-        filtered_gene_df = filter_genes_by_ids(df, gene_ids)
 
-        if filters:
-            final_df = apply_filters(filtered_gene_df, filters, session_id)
+        if not isinstance(filters, dict):
+            return Response(
+                {"error": "Invalid filters. Expected an object."},
+                status=400
+            )
+
+        # Require an explicit feature orientation.
+        # Never silently assume that features are rows.
+
+        if (
+            "featureAxis" not in request.data
+            or request.data.get("featureAxis") is None
+        ):
+            return Response(
+                {
+                    "error": (
+                        "Missing 'featureAxis'. "
+                        "Expected 'row' or 'col'."
+                    ),
+                    "code": "MISSING_FEATURE_AXIS",
+                },
+                status=400
+            )
+
+        # Validate the axis containing the selected features.
+        if (
+            not isinstance(feature_axis, str)
+            or feature_axis.strip().lower() not in ("row", "col")
+        ):
+            return Response(
+                {
+                    "error": "Invalid featureAxis. Expected 'row' or 'col'.",
+                    "code": "INVALID_FEATURE_AXIS",
+                },
+                status=400
+            )
+
+        feature_axis = feature_axis.strip().lower()
+
+        # --------------------------------------------------
+        # 3. Determine session type
+        # --------------------------------------------------
+
+        prefix = os.path.join(UPLOAD_DIR, session_id)
+
+        tsv_path = prefix + ".tsv"
+        manifest_path = prefix + "_structured.json"
+        matrix_path = prefix + "_structured.npz"
+
+        # Keep the original upload and selected imputation result separate.
+        imputed_prefix = prefix + "_imputed"
+        imputed_manifest_path = imputed_prefix + "_structured.json"
+        imputed_matrix_path = imputed_prefix + "_structured.npz"
+        imputation_state_path = prefix + "_imputation.json"
+
+        imputed_session = (
+            os.path.exists(imputed_manifest_path)
+            or os.path.exists(imputed_matrix_path)
+        )
+        imputation_state_exists = os.path.isfile(imputation_state_path)
+
+        structured_session = (
+            os.path.exists(manifest_path)
+            or os.path.exists(matrix_path)
+            or imputed_session
+            or imputation_state_exists
+        )
+
+        structured_prepared = None
+
+        # --------------------------------------------------
+        # 4. Load and filter the appropriate session
+        # --------------------------------------------------
+
+        if structured_session:
+
+            from .data_import.session_storage import (
+                load_correlation_session
+            )
+
+            from .data_import.structured_filters import (
+                select_structured_genes,
+                apply_structured_filters
+            )
+
+            # Resolve the exact analysis matrix. A selected imputation
+            # must never silently fall back to the original upload.
+            try:
+                prepared, session_source = load_correlation_session(prefix)
+            except DataImportError as error:
+                return Response(error.to_dict(), status=409)
+
+            # Select genes using original or unique identifiers.
+            prepared = select_structured_genes(
+                prepared,
+                gene_ids,
+                axis=feature_axis
+            )
+
+            # Apply metadata-aware row/column filters.
+            if filters:
+                prepared = apply_structured_filters(
+                    prepared,
+                    filters
+                )
+
+            structured_prepared = prepared
+
+            # The correlation engine expects features as rows
+            # and samples as columns.
+            # Column-oriented features must therefore be transposed.
+            final_df = (
+                prepared.matrix_df.T
+                if feature_axis == "col"
+                else prepared.matrix_df
+            )
+
+            logger.info(
+                "Structured correlation session (%s): %s, shape=%s",
+                session_source,
+                session_id,
+                final_df.shape
+            )
+
         else:
-            final_df = filtered_gene_df
-        
-        # ✅ Validate filtered data
+
+            # Legacy TSV pathway currently supports row features only.
+            if feature_axis == "col":
+                return Response(
+                    {
+                        "error": (
+                            "Column-oriented feature selection is "
+                            "currently supported only for structured sessions."
+                        ),
+                        "code": "UNSUPPORTED_FEATURE_AXIS",
+                    },
+                    status=400
+                )
+
+            # Preserve existing legacy TSV pathway.
+            if not os.path.isfile(tsv_path):
+                return Response(
+                    {"error": "Session data not found."},
+                    status=404
+                )
+
+            df = pd.read_csv(tsv_path, sep="\t")
+
+            filtered_gene_df = filter_genes_by_ids(
+                df,
+                gene_ids
+            )
+
+            if filters:
+                final_df = apply_filters(
+                    filtered_gene_df,
+                    filters,
+                    session_id
+                )
+            else:
+                final_df = filtered_gene_df
+
+            logger.info(
+                "Legacy correlation session: %s, shape=%s",
+                session_id,
+                final_df.shape
+            )
+
+        # --------------------------------------------------
+        # 5. Validate filtered data
+        # --------------------------------------------------
+
         if final_df.empty:
-            return Response({"error": "No data remaining after filtering"}, status=400)
-        
+            return Response(
+                {"error": "No data remaining after filtering"},
+                status=400
+            )
+
         if final_df.shape[0] < 2:
-            return Response({"error": "Need at least 2 genes for correlation analysis"}, status=400)
-        
-        # Set intelligent defaults if not provided
+            return Response(
+                {"error": "Need at least 2 genes for correlation analysis"},
+                status=400
+            )
+
+        if final_df.shape[1] < 2:
+            return Response(
+                {"error": "Need at least 2 samples for correlation analysis"},
+                status=400
+            )
+
+        # --------------------------------------------------
+        # 6. Preserve existing correlation parameters
+        # --------------------------------------------------
+
         optimized_filters = {
-            'correlationThreshold': filters.get('correlationThreshold', 0.5),  # Lower threshold to capture more correlations
-            'pValueThreshold': filters.get('pValueThreshold', 0.05),           # Less strict default
-            'maxCorrelations': filters.get('maxCorrelations', 20000),
-            'variancePercentile': filters.get('variancePercentile', 0.2),     # Keep top 80%
-            'minSamples': filters.get('minSamples', 10),
-            **filters  # Preserve any additional filters
+            'correlationThreshold': filters.get(
+                'correlationThreshold', 0.5
+            ),
+            'pValueThreshold': filters.get(
+                'pValueThreshold', 0.05
+            ),
+            'maxCorrelations': filters.get(
+                'maxCorrelations', 20000
+            ),
+            'variancePercentile': filters.get(
+                'variancePercentile', 0.2
+            ),
+            'minSamples': filters.get(
+                'minSamples', 10
+            ),
+            **filters
         }
-        
-        # Run ultra-optimized correlation computation
-        correlation_result = compute_correlation_matrix(final_df, optimized_filters)
-        
+
+        # --------------------------------------------------
+        # 7. Run existing correlation engine
+        # --------------------------------------------------
+
+        correlation_result = compute_correlation_matrix(
+            final_df,
+            optimized_filters
+        )
+
         if "error" in correlation_result:
             return Response({
                 "error": "Correlation computation failed",
                 "details": correlation_result["error"]
             }, status=500)
 
-        # Extract metadata for nodes that appear in correlations
-        node_metadata = {}
+        # --------------------------------------------------
+        # 8. Identify nodes appearing in correlations
+        # --------------------------------------------------
+
         unique_nodes = set()
 
         for corr in correlation_result.get('correlations', []):
             unique_nodes.add(corr['gene1'])
             unique_nodes.add(corr['gene2'])
 
-        try:
-            file_path = os.path.join(UPLOAD_DIR, f"{session_id}.tsv")
-            if os.path.exists(file_path):
-                original_df = pd.read_csv(file_path, sep="\t")
-                from .correlation_engine import detect_matrix_start
-                matrix_start_row, matrix_start_col = detect_matrix_start(original_df)
-                
-                # Get metadata columns (everything before the numeric matrix)
-                metadata_cols = original_df.columns[:matrix_start_col].tolist()
-                
-                # Extract metadata for each node that appears in correlations
+        # --------------------------------------------------
+        # 9. Extract node metadata
+        # --------------------------------------------------
+
+        node_metadata = {}
+
+        if structured_prepared is not None:
+
+            # Structured metadata is already separated from
+            # measurements and indexed by unique identifiers.
+
+            metadata_frame = (
+                structured_prepared.meta_col
+                if feature_axis == "col"
+                else structured_prepared.meta_row
+            )
+
+            for node_id in unique_nodes:
+
+                node_metadata[node_id] = {}
+
+                if (
+                    metadata_frame is None
+                    or node_id not in metadata_frame.index
+                ):
+                    continue
+
+                node_row = metadata_frame.loc[node_id]
+
+                for category in metadata_frame.columns:
+
+                    value = node_row[category]
+
+                    if pd.isna(value):
+                        continue
+
+                    value_str = str(value).strip()
+
+                    if value_str.lower() in (
+                        "", "nan", "none", "not available"
+                    ):
+                        continue
+
+                    key = str(category).replace(
+                        ' ', '_'
+                    ).lower()
+
+                    node_metadata[node_id][key] = value_str
+
+        else:
+
+            # Preserve legacy TSV metadata extraction.
+            from .correlation_engine import detect_matrix_start
+
+            try:
+                original_df = pd.read_csv(
+                    tsv_path,
+                    sep="\t"
+                )
+
+                # Use the existing views.py helper.
+                matrix_start_row, matrix_start_col = (
+                    detect_matrix_start(original_df)
+                )
+
+                metadata_cols = original_df.columns[
+                    :matrix_start_col
+                ].tolist()
+
+                data_rows = original_df.iloc[
+                    matrix_start_row:, :
+                ]
+
                 for node_id in unique_nodes:
-                    # Find the row for this node
-                    # Check if node_id matches the index or first column
+
                     node_row = None
-                    
-                    # Try to find node in the data rows (after metadata rows)
-                    data_rows = original_df.iloc[matrix_start_row:, :]
-                    
-                    # Check if node_id is in the index
+
                     if node_id in data_rows.index:
                         node_row = data_rows.loc[node_id]
-                    else:
-                        # Check first column for node ID
-                        if len(metadata_cols) > 0:
-                            first_col = metadata_cols[0]
-                            matching_rows = data_rows[data_rows[first_col].astype(str) == str(node_id)]
-                            if not matching_rows.empty:
-                                node_row = matching_rows.iloc[0]
-                    
-                    # Extract metadata for this node
+
+                    elif metadata_cols:
+
+                        first_col = metadata_cols[0]
+
+                        matching_rows = data_rows[
+                            data_rows[first_col].astype(str)
+                            == str(node_id)
+                        ]
+
+                        if not matching_rows.empty:
+                            node_row = matching_rows.iloc[0]
+
                     if node_row is not None:
+
                         node_metadata[node_id] = {}
-                        
+
                         for col in metadata_cols:
-                            value = node_row[col] if col in node_row.index else None
-                            if value is not None and pd.notna(value):
-                                # Skip the ID column (Unnamed: 0) since it's redundant
-                                if col == 'Unnamed: 0' or str(value) == str(node_id):
-                                    continue
-                                    
-                                # Parse structured metadata (e.g., "Cell_Type: B cells")
-                                value_str = str(value)
-                                if ':' in value_str:
-                                    # Split on ':' to get key-value pairs
-                                    parts = value_str.split(':', 1)
-                                    if len(parts) == 2:
-                                        key = parts[0].strip().replace(' ', '_').lower()
-                                        val = parts[1].strip()
-                                        node_metadata[node_id][key] = val
-                                else:
-                                    # Use column name as key
-                                    col_name = col.replace(' ', '_').lower()
-                                    node_metadata[node_id][col_name] = value_str
+
+                            value = (
+                                node_row[col]
+                                if col in node_row.index
+                                else None
+                            )
+
+                            if value is None or pd.isna(value):
+                                continue
+
+                            if (
+                                col == 'Unnamed: 0'
+                                or str(value) == str(node_id)
+                            ):
+                                continue
+
+                            value_str = str(value)
+
+                            if ':' in value_str:
+
+                                parts = value_str.split(':', 1)
+
+                                if len(parts) == 2:
+                                    key = parts[0].strip().replace(
+                                        ' ', '_'
+                                    ).lower()
+
+                                    val = parts[1].strip()
+
+                                    node_metadata[node_id][key] = val
+
+                            else:
+
+                                col_name = col.replace(
+                                    ' ', '_'
+                                ).lower()
+
+                                node_metadata[node_id][col_name] = (
+                                    value_str
+                                )
+
                     else:
                         node_metadata[node_id] = {}
 
-        except Exception as e:
-            logger.warning(f"Could not extract node metadata: {str(e)}")
-            node_metadata = {node: {} for node in unique_nodes}
+            except Exception as e:
 
-        n_correlations = correlation_result.get('totalCorrelations', 0)
-        estimated_size = get_correlation_data_size_estimate(n_correlations)
-        
-        # Enhanced response data with additional metadata
+                logger.warning(
+                    "Could not extract node metadata: %s",
+                    str(e)
+                )
+
+                node_metadata = {
+                    node: {} for node in unique_nodes
+                }
+
+        # --------------------------------------------------
+        # 10. Preserve existing API response structure
+        # --------------------------------------------------
+
+        n_correlations = correlation_result.get(
+            'totalCorrelations', 0
+        )
+
+        estimated_size = get_correlation_data_size_estimate(
+            n_correlations
+        )
+
         response_data = {
             "sessionId": session_id,
+            "featureAxis": feature_axis,
             "totalGenes": len(gene_ids),
-            "filteredGenes": final_df.shape[0] if hasattr(final_df, 'shape') else 0,
-            "filteredSamples": final_df.shape[1] if hasattr(final_df, 'shape') else 0,
+            "filteredGenes": final_df.shape[0],
+            "filteredSamples": final_df.shape[1],
             "correlationMatrix": correlation_result,
-            "nodeMetadata": node_metadata,  # ✅ Add node metadata
+            "nodeMetadata": node_metadata,
             "status": "computed",
-            "message": f"Successfully computed correlations for {correlation_result.get('totalCorrelations', 0):,} gene pairs",
+
+            "message": (
+                f"Successfully computed correlations for "
+                f"{n_correlations:,} gene pairs"
+            ),
+
             "filters": optimized_filters,
-            
-            # Additional metadata for frontend
+
             "performance": {
-                "optimizationLevel": "ULTRA_OPTIMIZED", 
-                "computationTime": correlation_result.get('computationTime', 0),
-                "pairsPerSecond": correlation_result.get('pairsPerSecond', 0),
-                "totalPairsComputed": correlation_result.get('totalPairsComputed', 0),
+                "optimizationLevel": "ULTRA_OPTIMIZED",
+                "computationTime": correlation_result.get(
+                    'computationTime', 0
+                ),
+                "pairsPerSecond": correlation_result.get(
+                    'pairsPerSecond', 0
+                ),
+                "totalPairsComputed": correlation_result.get(
+                    'totalPairsComputed', 0
+                ),
                 "estimatedResponseSize": estimated_size
             },
-            
-            # Data quality metrics
+
             "dataQuality": {
-                "correlationThreshold": optimized_filters['correlationThreshold'],
-                "significantCorrelations": correlation_result.get('totalCorrelations', 0),
-                "totalPossiblePairs": correlation_result.get('totalPairsComputed', 0),
+                "correlationThreshold": optimized_filters[
+                    'correlationThreshold'
+                ],
+                "significantCorrelations": n_correlations,
+                "totalPossiblePairs": correlation_result.get(
+                    'totalPairsComputed', 0
+                ),
                 "passRate": round(
-                    (correlation_result.get('totalCorrelations', 0) / 
-                     max(correlation_result.get('totalPairsComputed', 1), 1)) * 100, 2
+                    (
+                        n_correlations /
+                        max(
+                            correlation_result.get(
+                                'totalPairsComputed', 1
+                            ),
+                            1
+                        )
+                    ) * 100,
+                    2
                 )
             },
-            
-            # Pagination info for large result sets
+
             "pagination": {
-                "hasMore": correlation_result.get('totalSignificantFound', 0) > correlation_result.get('totalCorrelations', 0),
-                "totalAvailable": correlation_result.get('totalSignificantFound', 0),
-                "returned": correlation_result.get('totalCorrelations', 0)
+                "hasMore": (
+                    correlation_result.get(
+                        'totalSignificantFound', 0
+                    ) > n_correlations
+                ),
+                "totalAvailable": correlation_result.get(
+                    'totalSignificantFound', 0
+                ),
+                "returned": n_correlations
             }
         }
-        
+
         return Response(response_data, status=200)
-    
+
+    except DataImportError as e:
+
+        error_code = getattr(
+            e, "code", "DATA_IMPORT_ERROR"
+        )
+
+        details = getattr(e, "details", None)
+
+        error_status = (
+            404 if error_code == "SESSION_NOT_FOUND"
+            else 500 if error_code in (
+                "SESSION_INTEGRITY_ERROR",
+                "UNSUPPORTED_SESSION_VERSION"
+            )
+            else 400
+        )
+
+        payload = {
+            "error": str(e),
+            "error_code": error_code
+        }
+
+        if details:
+            payload["details"] = details
+
+        return Response(payload, status=error_status)
+
     except MemoryError:
-        error_message = f"Insufficient memory for correlation analysis with {len(gene_ids)} genes"
+
+        error_message = (
+            f"Insufficient memory for correlation analysis "
+            f"with {len(gene_ids)} genes"
+        )
+
         logger.error(error_message)
+
         return Response({
             "error": error_message,
             "suggestions": [
@@ -3067,8 +3816,11 @@ def correlation_network(request):
         }, status=413)
 
     except TimeoutError:
+
         error_message = "Correlation computation timed out"
+
         logger.error(error_message)
+
         return Response({
             "error": error_message,
             "suggestions": [
@@ -3080,13 +3832,21 @@ def correlation_network(request):
         }, status=408)
 
     except Exception as e:
+
         error_trace = traceback.format_exc()
-        logger.error(f"Error in correlation_network: {str(e)}", exc_info=True)
+
+        logger.error(
+            "Error in correlation_network: %s",
+            str(e),
+            exc_info=True
+        )
+
         return Response({
             "error": str(e),
             "traceback": error_trace,
             "errorType": type(e).__name__
         }, status=500)
+
     
 
 @api_view(['POST'])
@@ -3998,7 +4758,11 @@ def generate_fallback_response(command):
     }
 
 
-def build_prompt(command, command_history=None, filters=None, metadata=None):
+def build_prompt(
+    command, command_history=None, filters=None,
+    metadata=None, cluster_axis_choice='auto',
+    homepage=False
+):
     """
     Build a structured prompt to guide the Ollama model for heatmap data exploration.
     
@@ -4016,29 +4780,29 @@ def build_prompt(command, command_history=None, filters=None, metadata=None):
     if filters is None:
         filters = {}
 
-    has_row_metadata = bool(metadata and isinstance(metadata, dict) and metadata.get("row"))
-    has_col_metadata = bool(metadata and isinstance(metadata, dict) and metadata.get("col"))
+    axis_resolution = resolve_feature_axis(
+        metadata=metadata,
+        cluster_axis_choice=cluster_axis_choice,
+        homepage=homepage
+    )
 
-    # Infer biological axis semantics from metadata placement.
-    # This mirrors the frontend rule used for feature-cluster interaction.
-    if has_col_metadata and not has_row_metadata:
-        feature_axis = "rows"
-        sample_axis = "columns"
-        axis_semantics_ambiguous = False
-    elif has_row_metadata and not has_col_metadata:
-        feature_axis = "columns"
-        sample_axis = "rows"
-        axis_semantics_ambiguous = False
-    elif not has_row_metadata and not has_col_metadata:
-        # Preserve existing behavior when no metadata is available.
-        feature_axis = "rows"
-        sample_axis = "columns"
-        axis_semantics_ambiguous = False
-    else:
-        # Metadata on both axes does not safely identify feature vs sample axis.
-        feature_axis = None
-        sample_axis = None
-        axis_semantics_ambiguous = True
+    feature_axis = (
+        "rows"
+        if axis_resolution["feature_axis"] == "row"
+        else "columns"
+        if axis_resolution["feature_axis"] == "col"
+        else None
+    )
+
+    sample_axis = (
+        "columns"
+        if feature_axis == "rows"
+        else "rows"
+        if feature_axis == "columns"
+        else None
+    )
+
+    axis_semantics_ambiguous = axis_resolution["requires_confirmation"]
 
 
     
@@ -4090,7 +4854,9 @@ def build_prompt(command, command_history=None, filters=None, metadata=None):
     if axis_semantics_ambiguous:
         prompt += (
             "DATASET AXIS SEMANTICS:\n"
-            "- Feature/sample axis semantics are ambiguous because metadata exists on both axes.\n"
+            "- Available metadata does not establish whether rows or columns represent biological features.\n"
+        "- Do NOT assume either axis contains biological features.\n"
+        "- Ask the user to select Rows or Columns in the Cluster Analysis Axis control before feature-dependent analysis.\n"
             "- Do NOT silently assume that genes/features are rows or that samples are columns.\n"
             "- Explicit terms such as 'rows', 'columns', 'x axis', and 'y axis' still refer to their literal matrix axes.\n\n"
         )

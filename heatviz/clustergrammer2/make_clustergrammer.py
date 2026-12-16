@@ -40,12 +40,34 @@ from scipy.spatial.distance import pdist, squareform
 
 
 
-def make_cluster(data=None, assay_type='None', val_scale='Zscore', zscore_axis='row', results_file=False,sampleMetadata=None, imputation_method='auto', dist_type='euclidean', linkage_type='average', **imputation_kwargs):
+def make_cluster(data=None, assay_type='None', val_scale='Zscore', zscore_axis='row', results_file=False,sampleMetadata=None, imputation_method='auto', dist_type='euclidean', linkage_type='average', structured_import=None, structured_is_imputed=False, **imputation_kwargs):
 
     net = Network()
 
     try:
-        if isinstance(data, pd.DataFrame):
+        if structured_import is not None:
+            from heatviz.data_import.clustergrammer_adapter import (
+                build_clustergrammer_network,
+            )
+            from heatviz.data_import.imputation import (
+                impute_structured_input,
+            )
+
+            # Complete missing values on a working copy BEFORE
+            # normalization, ranking, and clustering.
+            working_input = (
+                structured_import
+                if structured_is_imputed
+                else impute_structured_input(
+                    structured_import,
+                    method=imputation_method,
+                    **imputation_kwargs
+                    )
+            )
+
+            net = build_clustergrammer_network(working_input)
+
+        elif isinstance(data, pd.DataFrame):
             # NOTE: .copy() is needed - removing it caused issues
             df = data.copy()
 

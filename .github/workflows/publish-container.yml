@@ -46,6 +46,7 @@ jobs:
         run: |
           docker build \
             --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/GumusLab/HeatmapBackend" \
             --label "org.opencontainers.image.version=$RELEASE_TAG" \
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
             -t "$IMAGE:$RELEASE_TAG" .

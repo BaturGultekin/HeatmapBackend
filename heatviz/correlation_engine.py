@@ -16,6 +16,7 @@ Key features:
 
 import numpy as np
 import pandas as pd
+from scipy.special import betainc
 import time
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -26,96 +27,102 @@ import warnings
 import heapq
 warnings.filterwarnings('ignore')
 
-@jit(nopython=True, parallel=True, fastmath=True)
-def ultra_fast_correlation_batch_numba(data_matrix, gene_pairs, min_samples=10):
-    """
-    Ultra-optimized correlation computation using Numba JIT compilation.
-    
-    Args:
-        data_matrix: 2D numpy array (genes x samples)
-        gene_pairs: 2D numpy array of gene index pairs
-        min_samples: Minimum valid samples required
-    
-    Returns:
-        correlations, p_values, sample_counts (all numpy arrays)
-    """
+@jit(nopython=True, parallel=True)
+def _pearson_batch_numba(data_matrix, gene_pairs, min_samples):
+    """Calculate Pearson coefficients using finite paired observations."""
     n_pairs = len(gene_pairs)
     n_samples = data_matrix.shape[1]
-    
-    # Pre-allocate results arrays
-    correlations = np.empty(n_pairs, dtype=np.float32)
-    p_values = np.empty(n_pairs, dtype=np.float32)
-    sample_counts = np.empty(n_pairs, dtype=np.int32)
-    
-    # Process pairs in parallel
+
+    correlations = np.zeros(n_pairs, dtype=np.float64)
+    sample_counts = np.zeros(n_pairs, dtype=np.int32)
+
     for i in prange(n_pairs):
         gene1_idx = gene_pairs[i, 0]
         gene2_idx = gene_pairs[i, 1]
-        
-        # Extract gene expression vectors
-        x = data_matrix[gene1_idx, :]
-        y = data_matrix[gene2_idx, :]
-        
-        # Fast NaN handling
-        valid_mask = ~(np.isnan(x) | np.isnan(y))
-        n_valid = np.sum(valid_mask)
-        
-        if n_valid < min_samples:
-            correlations[i] = 0.0
-            p_values[i] = 1.0
-            sample_counts[i] = n_valid
-            continue
-        
-        # Extract valid values (vectorized)
-        x_valid = x[valid_mask]
-        y_valid = y[valid_mask]
-        
-        # Fast correlation calculation using optimized formula
-        n = n_valid
-        sum_x = np.sum(x_valid)
-        sum_y = np.sum(y_valid)
-        sum_x2 = np.sum(x_valid * x_valid)
-        sum_y2 = np.sum(y_valid * y_valid)
-        sum_xy = np.sum(x_valid * y_valid)
-        
-        # Pearson correlation formula (numerically stable)
-        numerator = n * sum_xy - sum_x * sum_y
-        denominator_x = n * sum_x2 - sum_x * sum_x
-        denominator_y = n * sum_y2 - sum_y * sum_y
-        
-        if denominator_x <= 0 or denominator_y <= 0:
-            correlations[i] = 0.0
-            p_values[i] = 1.0
-        else:
-            correlation = numerator / np.sqrt(denominator_x * denominator_y)
-            
-            # Clamp correlation to valid range
-            if correlation > 1.0:
-                correlation = 1.0
-            elif correlation < -1.0:
-                correlation = -1.0
-            
-            correlations[i] = correlation
-            
-            # Fast p-value approximation for large samples
-            if n > 30:
-                # Fisher's z-transformation approximation
-                if abs(correlation) > 0.999:
-                    p_values[i] = 0.0
-                else:
-                    z = 0.5 * np.log((1 + correlation) / (1 - correlation))
-                    se = 1.0 / np.sqrt(n - 3)
-                    z_score = z / se
-                    # Approximate p-value using normal distribution
-                    p_values[i] = 2.0 * (1.0 - 0.5 * (1.0 + np.tanh(z_score / np.sqrt(2))))
-            else:
-                # Conservative p-value for small samples
-                t_stat = correlation * np.sqrt((n - 2) / (1 - correlation * correlation + 1e-10))
-                p_values[i] = 2.0 * (1.0 - np.minimum(np.abs(t_stat) / (np.sqrt(t_stat * t_stat + n - 2) + 1), 0.5))
-        
+
+        n_valid = 0
+        x0 = 0.0
+        y0 = 0.0
+        sum_x = 0.0
+        sum_y = 0.0
+
+        for j in range(n_samples):
+            x = np.float64(data_matrix[gene1_idx, j])
+            y = np.float64(data_matrix[gene2_idx, j])
+
+            if np.isfinite(x) and np.isfinite(y):
+                if n_valid == 0:
+                    x0 = x
+                    y0 = y
+
+                sum_x += x - x0
+                sum_y += y - y0
+                n_valid += 1
+
         sample_counts[i] = n_valid
-    
+
+        if n_valid < max(2, min_samples):
+            continue
+
+        mean_x = sum_x / n_valid
+        mean_y = sum_y / n_valid
+
+        ss_x = 0.0
+        ss_y = 0.0
+        ss_xy = 0.0
+
+        for j in range(n_samples):
+            x = np.float64(data_matrix[gene1_idx, j])
+            y = np.float64(data_matrix[gene2_idx, j])
+
+            if np.isfinite(x) and np.isfinite(y):
+                dx = (x - x0) - mean_x
+                dy = (y - y0) - mean_y
+
+                ss_x += dx * dx
+                ss_y += dy * dy
+                ss_xy += dx * dy
+
+        if ss_x > 0.0 and ss_y > 0.0:
+            r = (ss_xy / np.sqrt(ss_x)) / np.sqrt(ss_y)
+
+            if np.isfinite(r):
+                correlations[i] = min(1.0, max(-1.0, r))
+
+    return correlations, sample_counts
+
+
+def ultra_fast_correlation_batch_numba(
+    data_matrix, gene_pairs, min_samples=10
+):
+    """Calculate Pearson coefficients and exact two-sided p-values.
+
+    The parallel Numba kernel calculates correlation coefficients and
+    paired sample counts. SciPy evaluates the exact beta-distribution
+    significance calculation in a vectorized operation.
+    """
+    correlations, sample_counts = _pearson_batch_numba(
+        data_matrix, gene_pairs, min_samples
+    )
+
+    p_values = np.ones(len(gene_pairs), dtype=np.float64)
+
+    valid = sample_counts >= max(3, min_samples)
+
+    if np.any(valid):
+        abs_r = np.abs(correlations[valid])
+        n = sample_counts[valid].astype(np.float64)
+
+        beta_argument = (1.0 - abs_r) * (1.0 + abs_r)
+
+        p_values[valid] = betainc(
+            (n - 2.0) / 2.0,
+            0.5,
+            np.clip(beta_argument, 0.0, 1.0)
+        )
+
     return correlations, p_values, sample_counts
+
 
 def detect_matrix_start(df: pd.DataFrame) -> tuple:
     """Dynamically detect where the numeric data matrix starts."""
@@ -340,7 +347,7 @@ def compute_correlation_matrix(df, filters):
             raise e
         
         # Convert to optimized numpy arrays
-        data_matrix_values = data_matrix_clean.values.astype(np.float32)  # Memory efficient
+        data_matrix_values = np.ascontiguousarray(data_matrix_clean.to_numpy(dtype=np.float64))
         
         print(f"📊 NUMPY ARRAY: data_matrix_values shape: {data_matrix_values.shape}")
         

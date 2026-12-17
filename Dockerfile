@@ -6,16 +6,19 @@ ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-# Install system dependencies needed by numpy, scipy, scikit-learn, numba
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    g++ \
-    libffi-dev \
+# Apply available updates to installed OS packages
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
+# Install Python packaging tools and precompiled dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt gunicorn
+
+RUN python -m pip install --no-cache-dir --only-binary=:all: \
+    setuptools==81.0.0 wheel==0.46.3 \
+    && python -m pip install --no-cache-dir --only-binary=:all: \
+    -r requirements.txt gunicorn==27.0.1 \
+    && python -m pip check
 
 # Copy application code
 COPY . .

@@ -153,7 +153,8 @@ The matching frontend image is:
 ghcr.io/gumuslab/clusterchirp:v2.3.1
 ```
 
-Both packages currently require authorized registry access. Use the frontend
+Both container images are publicly available through GitHub Container Registry
+(GHCR). No registry login or personal access token is required. Use the frontend
 repository's Docker Compose configuration to launch both containers together.
 
 The default local installation does not configure persistent external

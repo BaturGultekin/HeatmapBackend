@@ -20,11 +20,11 @@ variable template, example data files, and installation instructions:
 
 **[ClusterChirp Installation Guide](https://github.com/GumusLab/HeatmapFrontend#quick-start-with-docker-compose)**
 
-Both repositories provide corresponding v2.3.0 release snapshots.
+Both repositories provide corresponding v2.3.1 release snapshots.
 
 - [Frontend repository](https://github.com/GumusLab/HeatmapFrontend)
-- [Frontend v2.3.0 release](https://github.com/GumusLab/HeatmapFrontend/releases/tag/v2.3.0)
-- [Backend v2.3.0 release](https://github.com/GumusLab/HeatmapBackend/releases/tag/v2.3.0)
+- [Frontend v2.3.1 release](https://github.com/GumusLab/HeatmapFrontend/releases/tag/v2.3.1)
+- [Backend v2.3.1 release](https://github.com/GumusLab/HeatmapBackend/releases/tag/v2.3.1)
 
 ## Backend Capabilities
 
@@ -141,16 +141,16 @@ or embedded in Docker images.
 
 ## Docker Distribution
 
-The backend v2.3.0 container is available through GitHub Container Registry:
+The backend v2.3.1 container is available through GitHub Container Registry:
 
 ```text
-ghcr.io/gumuslab/clusterchirp-backend:v2.3.0
+ghcr.io/gumuslab/clusterchirp-backend:v2.3.1
 ```
 
 The matching frontend image is:
 
 ```text
-ghcr.io/gumuslab/clusterchirp:v2.3.0
+ghcr.io/gumuslab/clusterchirp:v2.3.1
 ```
 
 Both packages currently require authorized registry access. Use the frontend

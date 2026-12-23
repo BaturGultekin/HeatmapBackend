@@ -1,0 +1,31 @@
+services:
+  backend:
+    image: clusterchirp-backend:minerva-py39-review
+    platform: linux/amd64
+
+    environment:
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      CLUSTERCHIRP_STRUCTURED_IMPORT: "1"
+      DJANGO_ALLOWED_HOSTS: "backend,localhost,127.0.0.1"
+      DJANGO_DEBUG: "False"
+
+    expose:
+      - "8000"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 3).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  frontend:
+    image: ghcr.io/gumuslab/clusterchirp:v2.3.1
+    platform: linux/amd64
+
+    ports:
+      - "127.0.0.1:8099:80"
+
+    depends_on:
+      backend:
+        condition: service_healthy

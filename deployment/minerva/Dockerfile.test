@@ -1,0 +1,22 @@
+FROM python:3.9.25-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV CLUSTERCHIRP_STRUCTURED_IMPORT=1
+
+WORKDIR /app
+
+COPY deployment/minerva/requirements-py39.txt /tmp/requirements-py39.txt
+
+RUN python -m pip install --no-cache-dir \
+    pip==25.3 setuptools==80.9.0 wheel==0.45.1 \
+    && python -m pip install --no-cache-dir \
+    --only-binary=:all: \
+    -r /tmp/requirements-py39.txt \
+    && python -m pip check
+
+COPY . .
+
+EXPOSE 8000
+
+CMD ["python", "manage.py", "runserver", "0.0.0.0:8000", "--noreload"]
